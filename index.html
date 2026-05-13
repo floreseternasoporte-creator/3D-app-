@@ -280,6 +280,12 @@
             transition: all 0.12s;
         }
         .interp-btn:hover, .interp-btn.active { border-color: var(--yellow); color: var(--yellow); }
+        .preset-btn {
+            background: var(--bg-base); border: 1px solid var(--border); border-radius: 4px;
+            color: var(--text-dim); cursor: pointer; font: 10px 'Outfit', sans-serif;
+            padding: 4px 5px; transition: all 0.12s;
+        }
+        .preset-btn:hover { border-color: var(--accent); color: var(--accent); background: rgba(61,155,255,0.08); }
 
         /* Onion Skin */
         .onion-ghost { opacity: 0.25; pointer-events: none; }
@@ -492,6 +498,20 @@
                         <input class="prop-input" id="range-end" type="number" value="120" style="width:45px;margin-left:6px;">
                     </div>
                     <canvas id="easing-preview" height="40" style="margin-top:6px;"></canvas>
+                    <div style="font-size:10px;color:var(--text-dim);margin:8px 0 4px;">Presets profesionales</div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+                        <button class="preset-btn" data-preset="cinematic-in">Cine In</button>
+                        <button class="preset-btn" data-preset="orbit">Órbita</button>
+                        <button class="preset-btn" data-preset="bounce-pop">Pop Bounce</button>
+                        <button class="preset-btn" data-preset="ae-wiggle">AE Wiggle</button>
+                    </div>
+                    <div style="font-size:10px;color:var(--text-dim);margin:8px 0 4px;">Efectos especiales JS</div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+                        <button class="preset-btn" data-fx="glow-pulse">Glow</button>
+                        <button class="preset-btn" data-fx="camera-shake">Shake Cam</button>
+                        <button class="preset-btn" data-fx="float-drift">Float</button>
+                        <button class="preset-btn" data-fx="clear">Limpiar FX</button>
+                    </div>
                 </div>
             </div>
             <!-- Sección Render -->
@@ -629,6 +649,7 @@ let gridVisible = true;
 let axesVisible = true;
 let showGraph = false;
 let cameraViewMode = false;
+const cameraRigBase = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
 
 // Panning / scrubbing state
 let isScrubbing = false;
@@ -667,6 +688,8 @@ const addMenu = $('add-menu');
 const raycaster = new THREE.Raycaster();
 const mouse = new THREE.Vector2();
 const tmpV3 = new THREE.Vector3();
+const tmpQuat = new THREE.Quaternion();
+const baseColor = new THREE.Color();
 
 // ===================== INIT =====================
 init();
@@ -679,6 +702,8 @@ function init() {
 
     camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 1000);
     camera.position.set(0, 6, 22);
+    cameraRigBase.position.copy(camera.position);
+    cameraRigBase.quaternion.copy(camera.quaternion);
 
     renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -734,6 +759,7 @@ function init() {
         if (e.value) pauseAnimation();
     });
     transformControls.addEventListener('change', () => {
+        if (selectedObject && !isPlaying) updateStaticBaseTransform(selectedObject);
         updatePropertiesPanel();
         if (autoKey && selectedObject) addKeyframe();
     });
@@ -787,7 +813,7 @@ function init() {
     $('btn-del-kf').addEventListener('click', deleteKeyframeAtCurrent);
     $('btn-copy-pose').addEventListener('click', copyPose);
     $('btn-paste-pose').addEventListener('click', pastePose);
-    $('btn-add-channel').addEventListener('click', () => notify('Canal personalizado (próximamente)'));
+    $('btn-add-channel').addEventListener('click', () => notify('Usa presets/FX para crear canales animados'));
 
     $('btn-dope').addEventListener('click', () => { showGraph = false; $('graph-editor').classList.remove('visible'); $('btn-dope').classList.add('active'); $('btn-graph').classList.remove('active'); renderTimeline(); });
     $('btn-graph').addEventListener('click', () => { showGraph = true; $('graph-editor').classList.add('visible'); $('btn-graph').classList.add('active'); $('btn-dope').classList.remove('active'); renderTimeline(); renderGraphEditor(); });
@@ -816,12 +842,20 @@ function init() {
     $('max-frames').addEventListener('change', () => { MAX_FRAMES = parseInt($('max-frames').value) || 120; $('range-end').value = MAX_FRAMES; renderTimeline(); });
     $('fps-select').addEventListener('change', () => { FPS = parseInt($('fps-select').value); notify('FPS: ' + FPS); });
 
+    document.querySelectorAll('[data-preset]').forEach(btn => {
+        btn.addEventListener('click', () => applyAnimationPreset(btn.dataset.preset));
+    });
+    document.querySelectorAll('[data-fx]').forEach(btn => {
+        btn.addEventListener('click', () => applyAfterEffectsPreset(btn.dataset.fx));
+    });
+
     // Add menu
     $('add-image-btn').addEventListener('click', () => { fileInput.click(); addMenu.style.display='none'; });
     $('add-cube-btn').addEventListener('click', () => { addPrimitive('box'); addMenu.style.display='none'; });
     $('add-sphere-btn').addEventListener('click', () => { addPrimitive('sphere'); addMenu.style.display='none'; });
     $('add-cylinder-btn').addEventListener('click', () => { addPrimitive('cylinder'); addMenu.style.display='none'; });
     $('add-light-btn').addEventListener('click', () => { addPointLight(); addMenu.style.display='none'; });
+    $('add-particles-btn').addEventListener('click', () => { addParticleBurst(); addMenu.style.display='none'; });
     $('add-text-btn').addEventListener('click', () => { toggleCameraPath(); addMenu.style.display='none'; });
     fileInput.addEventListener('change', handleFileUpload);
 
@@ -874,24 +908,17 @@ function animate() {
     if (isPlaying) {
         timeAccum += delta;
         const fd = 1 / FPS;
-        if (timeAccum >= fd) {
+        while (timeAccum >= fd) {
             timeAccum -= fd;
             let next = currentFrame + 1;
             if (next > MAX_FRAMES) next = looping ? 0 : (pauseAnimation(), MAX_FRAMES);
             setFrame(next);
         }
-        // Camera path animation
-        if (cameraViewMode && camPath) {
-            camPathT = currentFrame / MAX_FRAMES;
-            const pt = camPath.getPoint(camPathT);
-            const tang = camPath.getTangent(camPathT);
-            camera.position.lerp(pt, 0.1);
-            const lookAt = pt.clone().add(tang.multiplyScalar(5));
-            camera.lookAt(lookAt);
-        }
     }
 
+    evaluateSceneFrame(currentFrame, clock.elapsedTime);
     orbitControls.update();
+    updateCameraEffects(clock.elapsedTime);
     updateOnionSkin();
     renderer.render(scene, camera);
     updateCursorInfo();
@@ -899,9 +926,9 @@ function animate() {
 
 // ===================== FRAME MANAGEMENT =====================
 function setFrame(f) {
-    currentFrame = Math.max(0, Math.min(f, MAX_FRAMES));
+    currentFrame = clampFrame(f);
     frameDisplay.textContent = currentFrame;
-    sceneObjects.forEach(obj => applyKeyframes(obj, currentFrame));
+    evaluateSceneFrame(currentFrame, clock.elapsedTime);
     updatePropertiesPanel();
     renderTimeline();
     if (showGraph) renderGraphEditor();
@@ -918,6 +945,7 @@ function updateScrubber() {
 // ===================== KEYFRAME SYSTEM =====================
 function addKeyframe() {
     if (!selectedObject) { notify('⚠ Selecciona un objeto primero'); return; }
+    ensureAnimationData(selectedObject);
     const keys = selectedObject.userData.keyframes;
     const existing = keys.findIndex(k => k.frame === currentFrame);
     const kf = {
@@ -938,6 +966,7 @@ function addKeyframe() {
 
 function deleteKeyframeAtCurrent() {
     if (!selectedObject) return;
+    ensureAnimationData(selectedObject);
     selectedObject.userData.keyframes = selectedObject.userData.keyframes.filter(k => k.frame !== currentFrame);
     updateKFCount();
     notify('Keyframe eliminado');
@@ -959,6 +988,7 @@ function pastePose() {
     selectedObject.position.copy(copiedPose.position);
     selectedObject.quaternion.copy(copiedPose.quaternion);
     selectedObject.scale.copy(copiedPose.scale);
+    updateStaticBaseTransform(selectedObject);
     updatePropertiesPanel();
     if (autoKey) addKeyframe();
     notify('⎗ Pose pegada');
@@ -966,6 +996,7 @@ function pastePose() {
 
 function goPrevKeyframe() {
     if (!selectedObject) return;
+    ensureAnimationData(selectedObject);
     const keys = selectedObject.userData.keyframes;
     const prev = [...keys].reverse().find(k => k.frame < currentFrame);
     if (prev) setFrame(prev.frame);
@@ -974,6 +1005,7 @@ function goPrevKeyframe() {
 
 function goNextKeyframe() {
     if (!selectedObject) return;
+    ensureAnimationData(selectedObject);
     const keys = selectedObject.userData.keyframes;
     const next = keys.find(k => k.frame > currentFrame);
     if (next) setFrame(next.frame);
@@ -981,7 +1013,57 @@ function goNextKeyframe() {
 }
 
 function updateKFCount() {
-    if (selectedObject) $('kf-count').textContent = selectedObject.userData.keyframes.length;
+    if (selectedObject) {
+        ensureAnimationData(selectedObject);
+        $('kf-count').textContent = selectedObject.userData.keyframes.length;
+    }
+}
+
+function clampFrame(frame) {
+    return Math.max(0, Math.min(Math.round(frame) || 0, MAX_FRAMES));
+}
+
+function cloneTransformFrom(object) {
+    return {
+        position: object.position.clone(),
+        quaternion: object.quaternion.clone(),
+        scale: object.scale.clone()
+    };
+}
+
+function ensureAnimationData(object) {
+    object.userData ||= {};
+    object.userData.keyframes ||= [];
+    object.userData.effects ||= [];
+    object.userData.baseTransform ||= cloneTransformFrom(object);
+    if (object.material && !object.userData.baseMaterial) {
+        object.userData.baseMaterial = {
+            color: object.material.color?.clone(),
+            emissive: object.material.emissive?.clone(),
+            emissiveIntensity: object.material.emissiveIntensity || 0,
+            opacity: object.material.opacity ?? 1
+        };
+    }
+}
+
+function updateStaticBaseTransform(object) {
+    ensureAnimationData(object);
+    if (!object.userData.keyframes.length) object.userData.baseTransform = cloneTransformFrom(object);
+}
+
+function applyTransformSnapshot(object, snapshot) {
+    object.position.copy(snapshot.position);
+    object.quaternion.copy(snapshot.quaternion);
+    object.scale.copy(snapshot.scale);
+}
+
+function resetMaterialEffects(object) {
+    const base = object.userData.baseMaterial;
+    if (!base || !object.material) return;
+    if (base.color && object.material.color) object.material.color.copy(base.color);
+    if (base.emissive && object.material.emissive) object.material.emissive.copy(base.emissive);
+    if ('emissiveIntensity' in object.material) object.material.emissiveIntensity = base.emissiveIntensity;
+    object.material.opacity = base.opacity;
 }
 
 // ===================== INTERPOLATION =====================
@@ -1006,25 +1088,132 @@ function easeFunction(t, type) {
 }
 
 function applyKeyframes(object, frame) {
+    ensureAnimationData(object);
     const keys = object.userData.keyframes;
-    if (!keys || keys.length === 0) return;
-    if (keys.length === 1) {
-        object.position.copy(keys[0].position);
-        object.quaternion.copy(keys[0].quaternion);
-        object.scale.copy(keys[0].scale);
+    if (!keys.length) {
+        applyTransformSnapshot(object, object.userData.baseTransform);
         return;
     }
-    let prev = null, next = null;
-    if (frame <= keys[0].frame) { object.position.copy(keys[0].position); object.quaternion.copy(keys[0].quaternion); object.scale.copy(keys[0].scale); return; }
-    if (frame >= keys[keys.length-1].frame) { const l = keys[keys.length-1]; object.position.copy(l.position); object.quaternion.copy(l.quaternion); object.scale.copy(l.scale); return; }
-    for (let i = 0; i < keys.length-1; i++) {
-        if (frame >= keys[i].frame && frame <= keys[i+1].frame) { prev = keys[i]; next = keys[i+1]; break; }
+    if (keys.length === 1) {
+        applyTransformSnapshot(object, keys[0]);
+        return;
     }
-    const rawT = (frame - prev.frame) / (next.frame - prev.frame);
+    if (frame <= keys[0].frame) {
+        applyTransformSnapshot(object, keys[0]);
+        return;
+    }
+    const last = keys[keys.length - 1];
+    if (frame >= last.frame) {
+        applyTransformSnapshot(object, last);
+        return;
+    }
+
+    let prev = keys[0], next = keys[1];
+    for (let i = 0; i < keys.length - 1; i++) {
+        if (frame >= keys[i].frame && frame <= keys[i + 1].frame) {
+            prev = keys[i];
+            next = keys[i + 1];
+            break;
+        }
+    }
+    const span = Math.max(1, next.frame - prev.frame);
+    const rawT = (frame - prev.frame) / span;
     const t = easeFunction(rawT, prev.interp || currentInterp);
     object.position.lerpVectors(prev.position, next.position, t);
     object.quaternion.slerpQuaternions(prev.quaternion, next.quaternion, t);
     object.scale.lerpVectors(prev.scale, next.scale, t);
+}
+
+function evaluateSceneFrame(frame, timeSeconds = 0) {
+    sceneObjects.forEach(obj => {
+        applyKeyframes(obj, frame);
+        resetMaterialEffects(obj);
+        applyProceduralEffects(obj, frame, timeSeconds);
+    });
+}
+
+function applyProceduralEffects(object, frame, timeSeconds) {
+    ensureAnimationData(object);
+    object.userData.effects.forEach(effect => {
+        const endFrame = effect.startFrame + (effect.duration || MAX_FRAMES);
+        if (frame < effect.startFrame || frame > endFrame) return;
+        const progress = effect.duration ? (frame - effect.startFrame) / effect.duration : 1;
+        const localT = Math.max(0, Math.min(1, progress));
+        const eased = easeFunction(localT, effect.easing || 'bezier');
+        const phase = (timeSeconds * (effect.frequency || 1) + effect.seed) * Math.PI * 2;
+
+        if (effect.type === 'wiggle') {
+            object.position.x += Math.sin(phase * 1.13) * effect.amount * (1 - localT * 0.2);
+            object.position.y += Math.sin(phase * 1.71 + 1.2) * effect.amount * 0.65;
+            object.position.z += Math.cos(phase * 0.97) * effect.amount * 0.45;
+        }
+        if (effect.type === 'float') {
+            object.position.y += Math.sin(phase) * effect.amount;
+            tmpQuat.setFromAxisAngle(tmpV3.set(0, 0, 1), Math.sin(phase * 0.5) * effect.amount * 0.08);
+            object.quaternion.multiply(tmpQuat);
+        }
+        if (effect.type === 'spin') {
+            tmpQuat.setFromAxisAngle(tmpV3.set(0, 1, 0), eased * Math.PI * 2 * (effect.turns || 1));
+            object.quaternion.multiply(tmpQuat);
+        }
+        if (effect.type === 'pulseGlow' && object.material) {
+            if ('emissive' in object.material) {
+                baseColor.set(effect.color || 0x3d9bff);
+                object.material.emissive.copy(baseColor);
+                object.material.emissiveIntensity = effect.intensity * (0.45 + 0.55 * Math.sin(phase));
+            }
+            object.material.opacity = Math.max(0.2, Math.min(1, (object.userData.baseMaterial?.opacity ?? 1) * (0.85 + 0.15 * Math.sin(phase))));
+            object.material.transparent = object.material.opacity < 0.98 || object.material.transparent;
+        }
+        if (effect.type === 'particleBurst') {
+            const positions = object.geometry?.attributes?.position;
+            if (!positions) return;
+            const count = positions.count;
+            for (let i = 0; i < count; i++) {
+                const seed = (i * 12.9898) % 6.283;
+                const radius = 2 + Math.sin(seed * 7) * 0.8;
+                positions.setXYZ(
+                    i,
+                    Math.cos(seed + frame * 0.035) * radius * eased,
+                    Math.sin(seed * 1.7 + frame * 0.025) * radius * eased,
+                    Math.sin(seed + frame * 0.04) * radius * eased
+                );
+            }
+            positions.needsUpdate = true;
+        }
+    });
+}
+
+function updateCameraEffects(timeSeconds) {
+    if (!scene.userData.cameraShake) {
+        cameraRigBase.position.copy(camera.position);
+        cameraRigBase.quaternion.copy(camera.quaternion);
+    }
+
+    if (cameraViewMode && camPath) {
+        camPathT = currentFrame / MAX_FRAMES;
+        const pt = camPath.getPoint(camPathT);
+        const tang = camPath.getTangent(camPathT);
+        camera.position.lerp(pt, 0.1);
+        camera.lookAt(pt.clone().add(tang.multiplyScalar(5)));
+        cameraRigBase.position.copy(camera.position);
+        cameraRigBase.quaternion.copy(camera.quaternion);
+    }
+
+    const shake = scene.userData.cameraShake;
+    if (!shake) return;
+    if (clock.elapsedTime > shake.endTime) {
+        scene.userData.cameraShake = null;
+        camera.position.copy(cameraRigBase.position);
+        camera.quaternion.copy(cameraRigBase.quaternion);
+        return;
+    }
+    camera.position.copy(cameraRigBase.position);
+    camera.quaternion.copy(cameraRigBase.quaternion);
+    const fade = 1 - ((clock.elapsedTime - shake.startTime) / (shake.endTime - shake.startTime));
+    const amount = shake.amount * Math.max(0, fade);
+    camera.position.x += Math.sin(timeSeconds * 54.3 + shake.seed) * amount;
+    camera.position.y += Math.cos(timeSeconds * 47.1 + shake.seed) * amount * 0.7;
 }
 
 // ===================== ONION SKIN =====================
@@ -1169,6 +1358,7 @@ function applyPropertiesPanel() {
         THREE.MathUtils.degToRad(parseFloat($('rot-z').value)||0)
     );
     selectedObject.scale.set(parseFloat($('scl-x').value)||1, parseFloat($('scl-y').value)||1, parseFloat($('scl-z').value)||1);
+    updateStaticBaseTransform(selectedObject);
     if (autoKey) addKeyframe();
 }
 
@@ -1372,12 +1562,14 @@ function renderGraphEditor() {
         ctx.strokeStyle = ch.color; ctx.lineWidth = 1.5;
         ctx.beginPath();
         for (let f = 0; f <= MAX_FRAMES; f++) {
-            const tmpObj = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion(), scale: new THREE.Vector3(1,1,1), userData: { keyframes: keys } };
+            const tmpObj = {
+                position: new THREE.Vector3(),
+                quaternion: new THREE.Quaternion(),
+                scale: new THREE.Vector3(1, 1, 1),
+                userData: { keyframes: keys, effects: [], baseTransform: cloneTransformFrom(selectedObject) }
+            };
             applyKeyframes(tmpObj, f);
-            const v = f === 0 ? selectedObject.userData.keyframes.find(k=>k.frame===0)?.position.x ?? ch.fn(keys[0]) : ch.fn({position: tmpObj.position, quaternion: tmpObj.quaternion, scale: tmpObj.scale});
-            // Re-evaluate for this channel
-            applyKeyframes(tmpObj, f);
-            const val = ch.label === 'X' ? tmpObj.position.x : ch.label === 'Y' ? tmpObj.position.y : tmpObj.position.z;
+            const val = ch.fn(tmpObj);
             const x = toX(f), y = toY(val);
             f === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
         }
@@ -1429,7 +1621,6 @@ function onTrackWheel(e) {
     e.preventDefault();
     if (e.ctrlKey) {
         // Zoom
-        const oldZoom = trackZoom;
         trackZoom = Math.max(0.3, Math.min(10, trackZoom * (e.deltaY < 0 ? 1.15 : 0.87)));
     } else {
         // Pan
@@ -1443,8 +1634,10 @@ function drawEasingPreview() {
     const canvas = $('easing-preview');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const w = canvas.width || 180, h = canvas.height || 40;
-    canvas.width = canvas.parentElement?.clientWidth || 180;
+    const w = canvas.parentElement?.clientWidth || 180;
+    const h = 40;
+    canvas.width = w;
+    canvas.height = h;
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#1a1a1a'; ctx.fillRect(0, 0, w, h);
     ctx.strokeStyle = '#e8c06a'; ctx.lineWidth = 1.5;
@@ -1458,11 +1651,137 @@ function drawEasingPreview() {
     ctx.stroke();
 }
 
+
+// ===================== PROFESSIONAL PRESETS / AFTER EFFECTS-LIKE FX =====================
+function keySnapshot(frame, object = selectedObject) {
+    return {
+        frame: clampFrame(frame),
+        position: object.position.clone(),
+        quaternion: object.quaternion.clone(),
+        scale: object.scale.clone(),
+        interp: currentInterp
+    };
+}
+
+function setPresetKeyframes(object, keyframes, message) {
+    ensureAnimationData(object);
+    object.userData.keyframes = keyframes
+        .map(k => ({ ...k, frame: clampFrame(k.frame) }))
+        .sort((a, b) => a.frame - b.frame);
+    selectObject(object);
+    setFrame(object.userData.keyframes[0]?.frame ?? currentFrame);
+    updateKFCount();
+    notify(message);
+}
+
+function applyAnimationPreset(preset) {
+    if (!selectedObject) { notify('⚠ Selecciona un objeto primero'); return; }
+    ensureAnimationData(selectedObject);
+    const start = currentFrame;
+    const end = Math.min(MAX_FRAMES, start + Math.round(FPS * 2));
+    const mid = Math.round((start + end) / 2);
+    const base = keySnapshot(start);
+    const keys = [base];
+
+    if (preset === 'cinematic-in') {
+        const first = keySnapshot(start);
+        first.position.z += 8;
+        first.position.y += 2;
+        first.scale.multiplyScalar(0.35);
+        first.interp = 'bezier';
+        const last = keySnapshot(end);
+        last.interp = 'elastic';
+        setPresetKeyframes(selectedObject, [first, last], '🎬 Preset Cine In aplicado');
+        return;
+    }
+
+    if (preset === 'orbit') {
+        const radius = 5;
+        for (let i = 0; i <= 4; i++) {
+            const angle = (i / 4) * Math.PI * 2;
+            const k = keySnapshot(start + (end - start) * (i / 4));
+            k.position.x = base.position.x + Math.cos(angle) * radius;
+            k.position.z = base.position.z + Math.sin(angle) * radius;
+            k.quaternion.setFromEuler(new THREE.Euler(0, -angle, 0));
+            k.interp = 'bezier';
+            keys.push(k);
+        }
+        setPresetKeyframes(selectedObject, keys.slice(1), '🛰 Órbita profesional aplicada');
+        return;
+    }
+
+    if (preset === 'bounce-pop') {
+        const squash = keySnapshot(start);
+        squash.scale.set(base.scale.x * 1.35, base.scale.y * 0.55, base.scale.z * 1.35);
+        squash.interp = 'bounce';
+        const overshoot = keySnapshot(mid);
+        overshoot.position.y += 2.2;
+        overshoot.scale.multiplyScalar(1.18);
+        overshoot.interp = 'elastic';
+        const settle = keySnapshot(end);
+        settle.interp = 'bezier';
+        setPresetKeyframes(selectedObject, [squash, overshoot, settle], '🏀 Pop Bounce aplicado');
+        return;
+    }
+
+    if (preset === 'ae-wiggle') {
+        addEffectToObject(selectedObject, { type: 'wiggle', amount: 0.18, frequency: 4.2, duration: end - start });
+        notify('〰️ AE Wiggle añadido al objeto');
+    }
+}
+
+function addEffectToObject(object, effect) {
+    ensureAnimationData(object);
+    object.userData.effects.push({
+        startFrame: currentFrame,
+        duration: Math.max(1, effect.duration ?? MAX_FRAMES),
+        seed: Math.random() * 10,
+        easing: 'bezier',
+        ...effect
+    });
+}
+
+function applyAfterEffectsPreset(fx) {
+    if (fx === 'camera-shake') {
+        scene.userData.cameraShake = {
+            startTime: clock.elapsedTime,
+            endTime: clock.elapsedTime + 1.2,
+            amount: 0.18,
+            seed: Math.random() * 100
+        };
+        notify('🎥 Shake Cam estilo After Effects');
+        return;
+    }
+
+    if (!selectedObject) { notify('⚠ Selecciona un objeto primero'); return; }
+    ensureAnimationData(selectedObject);
+
+    if (fx === 'clear') {
+        selectedObject.userData.effects = [];
+        resetMaterialEffects(selectedObject);
+        evaluateSceneFrame(currentFrame, clock.elapsedTime);
+        notify('🧹 FX limpiados');
+        return;
+    }
+
+    if (fx === 'glow-pulse') {
+        addEffectToObject(selectedObject, { type: 'pulseGlow', color: 0x3d9bff, intensity: 1.8, frequency: 1.6, duration: MAX_FRAMES });
+        notify('✨ Glow Pulse añadido');
+        return;
+    }
+
+    if (fx === 'float-drift') {
+        addEffectToObject(selectedObject, { type: 'float', amount: 0.55, frequency: 0.75, duration: MAX_FRAMES });
+        notify('🌊 Float Drift añadido');
+    }
+}
+
 // ===================== ADD OBJECTS =====================
 function makeObject(mesh, name, color) {
     mesh.name = name;
     mesh.castShadow = true; mesh.receiveShadow = true;
-    mesh.userData = { isLayer: true, keyframes: [], color };
+    mesh.userData = { isLayer: true, keyframes: [], effects: [], color };
+    ensureAnimationData(mesh);
     scene.add(mesh);
     sceneObjects.push(mesh);
     selectObject(mesh);
@@ -1497,12 +1816,35 @@ function addPointLight() {
     mesh.add(light);
     mesh.position.set(0, 6, 0);
     mesh.name = 'Luz Puntual';
-    mesh.userData = { isLayer: true, keyframes: [], color: '#ffff88', isLight: true, lightRef: light };
+    mesh.userData = { isLayer: true, keyframes: [], effects: [], color: '#ffff88', isLight: true, lightRef: light };
+    ensureAnimationData(mesh);
     scene.add(mesh);
     sceneObjects.push(mesh);
     selectObject(mesh);
     updateOutliner();
     notify('💡 Luz puntual añadida');
+}
+
+
+function addParticleBurst() {
+    const count = 180;
+    const geo = new THREE.BufferGeometry();
+    const positions = new Float32Array(count * 3);
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({
+        color: 0x66ccff,
+        size: 0.08,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+    const particles = new THREE.Points(geo, mat);
+    particles.name = `Partículas FX ${sceneObjects.length + 1}`;
+    particles.position.set(0, 3, 0);
+    makeObject(particles, particles.name, '#66ccff');
+    addEffectToObject(particles, { type: 'particleBurst', duration: MAX_FRAMES, frequency: 1 });
+    notify('✨ Sistema de partículas FX añadido');
 }
 
 function handleFileUpload(e) {
@@ -1549,23 +1891,32 @@ function deleteSelected() {
 }
 
 // ===================== RESET TRANSFORMS =====================
-function resetPosition() { if (!selectedObject) return; selectedObject.position.set(0, selectedObject.position.y, 0); updatePropertiesPanel(); if (autoKey) addKeyframe(); }
-function resetRotation() { if (!selectedObject) return; selectedObject.rotation.set(0,0,0); updatePropertiesPanel(); if (autoKey) addKeyframe(); }
-function resetScale() { if (!selectedObject) return; selectedObject.scale.set(1,1,1); updatePropertiesPanel(); if (autoKey) addKeyframe(); }
+function resetPosition() { if (!selectedObject) return; selectedObject.position.set(0, selectedObject.position.y, 0); updateStaticBaseTransform(selectedObject); updatePropertiesPanel(); if (autoKey) addKeyframe(); }
+function resetRotation() { if (!selectedObject) return; selectedObject.rotation.set(0,0,0); updateStaticBaseTransform(selectedObject); updatePropertiesPanel(); if (autoKey) addKeyframe(); }
+function resetScale() { if (!selectedObject) return; selectedObject.scale.set(1,1,1); updateStaticBaseTransform(selectedObject); updatePropertiesPanel(); if (autoKey) addKeyframe(); }
 
 function duplicateSelected() {
     if (!selectedObject) return;
+    ensureAnimationData(selectedObject);
     const clone = selectedObject.clone();
     clone.name = (selectedObject.name || 'Objeto') + ' copia';
     clone.position.x += 2;
-    clone.userData = { isLayer: true, keyframes: JSON.parse(JSON.stringify(selectedObject.userData.keyframes || [])), color: selectedObject.userData.color };
-    // Fix userData keyframes (re-clone vectors)
-    clone.userData.keyframes = (selectedObject.userData.keyframes || []).map(k => ({
-        frame: k.frame, interp: k.interp,
-        position: new THREE.Vector3(k.position.x, k.position.y, k.position.z),
-        quaternion: new THREE.Quaternion(k.quaternion.x, k.quaternion.y, k.quaternion.z, k.quaternion.w),
-        scale: new THREE.Vector3(k.scale.x, k.scale.y, k.scale.z)
-    }));
+    clone.userData = {
+        isLayer: true,
+        keyframes: (selectedObject.userData.keyframes || []).map(k => {
+            const position = k.position.clone();
+            position.x += 2;
+            return {
+                frame: k.frame, interp: k.interp,
+                position,
+                quaternion: k.quaternion.clone(),
+                scale: k.scale.clone()
+            };
+        }),
+        effects: (selectedObject.userData.effects || []).map(effect => ({ ...effect, seed: Math.random() * 10 })),
+        color: selectedObject.userData.color
+    };
+    ensureAnimationData(clone);
     scene.add(clone);
     sceneObjects.push(clone);
     selectObject(clone);
@@ -1595,8 +1946,8 @@ function onKeyDown(e) {
     if (e.target.tagName === 'INPUT' || e.target.isContentEditable) return;
     const k = e.key.toLowerCase();
     if (k === ' ') { e.preventDefault(); togglePlay(); }
-    else if (k === 'i') addKeyframe();
     else if (k === 'i' && e.altKey) deleteKeyframeAtCurrent();
+    else if (k === 'i') addKeyframe();
     else if (k === 'g') setMode('translate');
     else if (k === 'r') setMode('rotate');
     else if (k === 's' && !e.ctrlKey) setMode('scale');
